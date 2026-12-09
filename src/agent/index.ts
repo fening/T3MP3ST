@@ -8,6 +8,7 @@
 
 import { EventEmitter } from 'eventemitter3';
 import type { LLMBackbone } from '../llm/index.js';
+import { isLikelyRefusal } from '../llm/index.js';
 import type { Arsenal } from '../arsenal/index.js';
 import {
   ToolError,
@@ -383,8 +384,12 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
     let finalSummaryError: string | undefined;
     try {
       const finalResponse = await this.llm.chat(messages, { maxTokens: 2048 });
-      summary = (finalResponse.content || '').trim();
       tokensUsed += finalResponse.usage?.totalTokens || 0;
+      // A refused final-summary turn carries decline/safeguard text, not a debrief — don't let that
+      // text masquerade as the summary. Treat it as empty so the findings-based debrief is used.
+      summary = isLikelyRefusal(finalResponse.content, finalResponse.finishReason)
+        ? ''
+        : (finalResponse.content || '').trim();
       // capture the structured debrief from the limit-summary too (same contract as the clean finish)
       for (const f of this.parseFinalFindings(summary)) {
         if (!allFindings.some((x) => x.title === f.title)) allFindings.push(f);

@@ -1432,7 +1432,7 @@ function envelopeRefused(json: ClaudeJsonEnvelope): boolean {
 }
 
 /** Parse the envelope; invalid usage is omitted so the caller can retain content and estimate. */
-function parseClaudeJsonEnvelope(raw: string): ParsedClaudeEnvelope | null {
+export function parseClaudeJsonEnvelope(raw: string): ParsedClaudeEnvelope | null {
   let json: ClaudeJsonEnvelope;
   try {
     json = JSON.parse(raw);

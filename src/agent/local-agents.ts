@@ -429,7 +429,7 @@ function agentFailureOutput(output: string): string | null {
  * instead RESOLVE the envelope so LocalAgentAdapter parses it and marks finishReason:'refusal',
  * routing it through the soft-failure path the whole fallback design exists for.
  */
-function isClaudeRefusalEnvelope(output: string): boolean {
+export function isClaudeRefusalEnvelope(output: string): boolean {
   const text = output.trim();
   if (!text.startsWith('{')) return false;
   let json: { stop_reason?: unknown; subtype?: unknown; is_error?: unknown; result?: unknown };
