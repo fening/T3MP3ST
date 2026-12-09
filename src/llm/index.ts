@@ -1401,6 +1401,13 @@ class CodexAdapter implements LLMProviderAdapter {
 interface ClaudeJsonEnvelope {
   result?: string;
   session_id?: string;
+  // Refusal/error signalling. On a safety/policy refusal the CLI emits stop_reason:"refusal"
+  // (often with an empty result and output_tokens:0); is_error / an "error"-ish subtype mark
+  // other declined-but-200 shapes. Parsed so the backbone can route these through the SOFT
+  // failure path (reframe + fallback) instead of a hard throw.
+  stop_reason?: string;
+  subtype?: string;
+  is_error?: boolean;
   usage?: {
     input_tokens?: number;
     output_tokens?: number;
@@ -1409,26 +1416,48 @@ interface ClaudeJsonEnvelope {
   };
 }
 
+type ParsedClaudeEnvelope = {
+  content: string;
+  sessionId?: string;
+  usage?: LLMResponse['usage'];
+  /** True when the envelope carries a safety/policy refusal signal (stop_reason / subtype / is_error). */
+  refused?: boolean;
+};
+
+/** Does this parsed envelope signal a refusal (vs. a substantive answer)? */
+function envelopeRefused(json: ClaudeJsonEnvelope): boolean {
+  return json.stop_reason === 'refusal'
+    || /refus/i.test(json.subtype || '')
+    || (json.is_error === true && /refus|polic|declin/i.test(json.result || ''));
+}
+
 /** Parse the envelope; invalid usage is omitted so the caller can retain content and estimate. */
-function parseClaudeJsonEnvelope(raw: string): { content: string; sessionId?: string; usage?: LLMResponse['usage'] } | null {
+export function parseClaudeJsonEnvelope(raw: string): ParsedClaudeEnvelope | null {
   let json: ClaudeJsonEnvelope;
   try {
     json = JSON.parse(raw);
   } catch {
     return null;
   }
-  if (typeof json.result !== 'string') return null;
+  const refused = envelopeRefused(json);
+  // A refusal often arrives with no `result` string at all (empty completion). Still surface it
+  // as a parsed, refused envelope with empty content so the adapter can mark finishReason:'refusal'
+  // rather than falling through to the raw-JSON hard-error path.
+  if (typeof json.result !== 'string') {
+    if (refused) return { content: '', refused };
+    return null;
+  }
   const sessionId = typeof json.session_id === 'string' && json.session_id ? json.session_id : undefined;
   const u = json.usage || {};
   const tokenValues = [u.input_tokens, u.output_tokens, u.cache_creation_input_tokens, u.cache_read_input_tokens];
   if (!tokenValues.some((v) => v !== undefined)
       || tokenValues.some((v) => v !== undefined && (!Number.isFinite(v) || v < 0))) {
-    return { content: json.result, sessionId };
+    return { content: json.result, sessionId, refused };
   }
   const promptTokens = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
   const completionTokens = u.output_tokens ?? 0;
-  if (promptTokens + completionTokens === 0) return { content: json.result, sessionId };
-  return { content: json.result, sessionId, usage: { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens } };
+  if (promptTokens + completionTokens === 0) return { content: json.result, sessionId, refused };
+  return { content: json.result, sessionId, refused, usage: { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens } };
 }
 
 // Character-based fallback ONLY — used when the real envelope can't be parsed (older CLI,
@@ -1548,10 +1577,15 @@ class LocalAgentAdapter implements LLMProviderAdapter {
     // Tool-calling over text: if the Arsenal was offered, parse the agent's tool requests so the
     // ReAct loop EXECUTES them instead of treating this planning turn as the (abstaining) final answer.
     const toolCalls = options?.tools?.length ? enforceToolCallBoundary(content, options.tools).calls : undefined;
+    // A Claude refusal envelope (stop_reason:"refusal") is surfaced as finishReason:'refusal' so
+    // classifySoftFailure routes it through the SOFT path (honest-authz reframe + model fallback)
+    // instead of a hard throw — otherwise the one safety-refusal the whole fallback design exists
+    // to recover from would never reach it on the keyless/local-agent backbone.
+    const finishReason = toolCalls?.length ? 'tool_calls' : (parsed?.refused ? 'refusal' : 'stop');
     return {
       content,
       model: `local-agent:${agentId}${agentModel ? '/' + agentModel : ''}`,
-      finishReason: toolCalls?.length ? 'tool_calls' : 'stop',
+      finishReason,
       toolCalls,
       usage,
     };
@@ -1584,7 +1618,10 @@ class LocalAgentAdapter implements LLMProviderAdapter {
  * must bind to a help-class object like help/assist/provide/create).
  */
 export function isLikelyRefusal(content?: string, finishReason?: string): boolean {
-  if (finishReason === 'content_filter') return true;
+  // content_filter = provider-side block; refusal = the model declined (e.g. Claude Code's
+  // stop_reason:"refusal", mapped on the local-agent adapter). Either is a refusal regardless of
+  // whether any decline text accompanies it — a refusal often carries an EMPTY completion.
+  if (finishReason === 'content_filter' || finishReason === 'refusal') return true;
   const raw = (content || '').trim();
   if (!raw) return false;
   if (raw.length > 1200) return false; // long substantive output is not a refusal
@@ -1760,6 +1797,7 @@ constructor(config: LLMConfig) {
 
     let lastError: Error | null = null;
     let reframeNext = false; // honest authz restatement on the hop after a refusal
+    let reframedInPlace = false; // guards the single bottom-of-ladder in-place reframe retry
     const trail: string[] = [];
 
     for (let rung = 0; rung < ladder.length; rung++) {
@@ -1829,6 +1867,23 @@ constructor(config: LLMConfig) {
         if (hasNext) {
           this.emit('request:fallback', { fromModel: hop.model, toModel: ladder[rung + 1].model, engaged: true, reason: soft });
           continue;
+        }
+        // Bottom of the ladder with no hop left. A refusal here would otherwise go unrecovered on a
+        // single-model (keyless/local-agent) setup — the reframe only ever fired on the NEXT rung,
+        // which doesn't exist. Give the honest-authz restatement exactly one in-place retry on the
+        // same model so single-model configs get the same refusal recovery a multi-model ladder has.
+        // A refusal that survives the honest reframe is respected (returned as-is), by design.
+        if (soft === 'refusal' && !reframedInPlace && !options?.signal?.aborted) {
+          reframedInPlace = true;
+          try {
+            const retry = await adapter.chat(reframeWithAuthorizedContext(messages), options);
+            if (!classifySoftFailure(retry)) {
+              this.emit('request:fallback', { fromModel: hop.model, toModel: hop.model, engaged: true, reason: 'recovered_after:reframe' });
+              this.emit('request:complete', { response: retry, durationMs: Date.now() - startTime });
+              return retry;
+            }
+            response = retry; // still refused/empty — surface the honest response below
+          } catch { /* reframe retry failed hard — fall through and surface the original response */ }
         }
         // bottom of the ladder: surface the best-effort / honest response, don't throw
         this.emit('request:complete', { response, durationMs: Date.now() - startTime });

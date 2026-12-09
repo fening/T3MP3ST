@@ -421,6 +421,24 @@ function agentFailureOutput(output: string): string | null {
   return null;
 }
 
+/**
+ * Does `output` look like a Claude Code `--output-format json` result envelope that carries a
+ * safety/policy REFUSAL (stop_reason:"refusal", an "error"-ish subtype, or is_error with decline
+ * text)? Such a run can exit non-zero, which the generic close handler would otherwise reject as an
+ * opaque raw-JSON hard error — bypassing the backbone's refusal detection (reframe + fallback). We
+ * instead RESOLVE the envelope so LocalAgentAdapter parses it and marks finishReason:'refusal',
+ * routing it through the soft-failure path the whole fallback design exists for.
+ */
+export function isClaudeRefusalEnvelope(output: string): boolean {
+  const text = output.trim();
+  if (!text.startsWith('{')) return false;
+  let json: { stop_reason?: unknown; subtype?: unknown; is_error?: unknown; result?: unknown };
+  try { json = JSON.parse(text); } catch { return false; }
+  return json.stop_reason === 'refusal'
+    || (typeof json.subtype === 'string' && /refus/i.test(json.subtype))
+    || (json.is_error === true && typeof json.result === 'string' && /refus|polic|declin/i.test(json.result));
+}
+
 function envTimeoutMs(name: string, fallback: number): number {
   const parsed = Number(process.env[name]);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -545,6 +563,10 @@ export function localAgentChat(id: string, prompt: string, opts: { model?: strin
       finish(() => {
         const semanticError = agentFailureOutput(content);
         if (code === 0 && content && !semanticError) resolve(content);
+        // A Claude refusal can exit non-zero; resolve the envelope (not reject) so the adapter can
+        // classify it as a soft refusal and the backbone's reframe/fallback can engage, instead of
+        // this surfacing as an opaque raw-JSON hard error that dead-ends an authorized run.
+        else if (id === 'claude' && content && isClaudeRefusalEnvelope(content)) resolve(content);
         else if (semanticError) reject(new Error(semanticError));
         else reject(new Error((errOut.trim() || content || `exited with code ${code}`).slice(0, 800)));
       });
