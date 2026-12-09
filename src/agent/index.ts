@@ -379,11 +379,11 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
       content: 'You have reached the maximum number of steps. Please provide a final summary of everything you discovered, including all findings and recommendations.',
     });
 
-    let summary = 'Agent reached iteration limit without producing a final summary.';
+    let summary = '';
     let finalSummaryError: string | undefined;
     try {
       const finalResponse = await this.llm.chat(messages, { maxTokens: 2048 });
-      summary = finalResponse.content;
+      summary = (finalResponse.content || '').trim();
       tokensUsed += finalResponse.usage?.totalTokens || 0;
       // capture the structured debrief from the limit-summary too (same contract as the clean finish)
       for (const f of this.parseFinalFindings(summary)) {
@@ -391,6 +391,12 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
       }
     } catch (error) {
       finalSummaryError = error instanceof Error ? error.message : String(error);
+    }
+    // The forced final-summary turn can come back empty, be refused, or throw. None of that should
+    // discard a run that already gathered evidence during the loop — synthesize a debrief from the
+    // collected findings so the operation REPORTS instead of stalling on a bare error string.
+    if (!summary) {
+      summary = this.synthesizeFinalSummary(allFindings, steps, finalSummaryError);
     }
 
     const result: AgentResult = {
@@ -639,6 +645,42 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
     }
 
     return parts.join('\n');
+  }
+
+  /**
+   * Build a factual debrief when the LLM's final-summary turn produced nothing usable (empty,
+   * refused, or threw). Reports only what the loop actually observed — the findings already
+   * collected (with their real provenance) and tool-execution counts — never fabricated analysis.
+   * Keeps a run that gathered evidence from being discarded over a failed summary turn.
+   */
+  private synthesizeFinalSummary(
+    findings: ToolFinding[],
+    steps: AgentStep[],
+    finalSummaryError?: string,
+  ): string {
+    const toolCalls = steps.filter((s) => s.type === 'tool_call').length;
+    const toolOk = steps.filter((s) => s.type === 'tool_call' && s.toolResult?.success).length;
+    const lines: string[] = [];
+    lines.push(
+      finalSummaryError
+        ? `Final-summary generation failed (${finalSummaryError.slice(0, 200)}); debrief synthesized from collected evidence.`
+        : 'The model did not return a final summary (empty or declined); debrief synthesized from collected evidence.',
+    );
+    lines.push(`Ran ${toolCalls} tool call(s), ${toolOk} succeeded, over ${steps.length} step(s).`);
+    if (findings.length === 0) {
+      lines.push('No findings were recorded during the run.');
+    } else {
+      const order: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+      const sorted = [...findings].sort(
+        (a, b) => (order[a.severity] ?? 9) - (order[b.severity] ?? 9),
+      );
+      lines.push(`${findings.length} finding(s) recorded:`);
+      for (const f of sorted) {
+        const prov = f.provenance === 'tool' ? 'tool-backed' : 'model-asserted (unverified)';
+        lines.push(`  - [${String(f.severity).toUpperCase()}] ${f.title} — ${prov}`);
+      }
+    }
+    return lines.join('\n');
   }
 
   /**
